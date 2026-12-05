@@ -19,18 +19,20 @@ layout(set = 0, binding = 0) uniform CameraUBO {
 
 layout(set = 0, binding = 1) uniform texture2D tRawGi;
 layout(set = 0, binding = 2) uniform texture2D tPrevGi;
-layout(set = 0, binding = 3) uniform texture2D tDepth;
-layout(set = 0, binding = 4) uniform texture2D tSurface;
-layout(set = 0, binding = 5) uniform texture2D tVelocity;
-layout(set = 0, binding = 6) uniform sampler sLinear;
-layout(set = 0, binding = 7) uniform sampler sPoint;
-layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uOutDenoisedGi;
+layout(set = 0, binding = 3) uniform texture2D tPrevMoments;
+layout(set = 0, binding = 4) uniform texture2D tDepth;
+layout(set = 0, binding = 5) uniform texture2D tSurface;
+layout(set = 0, binding = 6) uniform texture2D tVelocity;
+layout(set = 0, binding = 7) uniform sampler sLinear;
+layout(set = 0, binding = 8) uniform sampler sPoint;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D uOutTemporalGi;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D uOutMoments;
 
 layout(push_constant) uniform GiDenoisePC {
     float temporalBlend;
     float historyValid;
     float useVelocity;
-    float pad;
+    float useSvgf;
 } pc;
 
 vec3 OctDecode(vec2 e) {
@@ -48,64 +50,107 @@ float LinearizeDepth(float d) {
     return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
 }
 
+float Luma(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 dims = imageSize(uOutDenoisedGi);
+    ivec2 dims = imageSize(uOutTemporalGi);
     if (gid.x >= dims.x || gid.y >= dims.y) return;
 
     vec2 invDims = 1.0 / vec2(dims);
-    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
     float centerD = texture(sampler2D(tDepth, sPoint), uv).r;
     if (centerD >= 0.9997) {
-        imageStore(uOutDenoisedGi, gid, vec4(0.0));
+        imageStore(uOutTemporalGi, gid, vec4(0.0));
+        imageStore(uOutMoments, gid, vec4(0.0));
         return;
     }
 
     float centerLinZ = LinearizeDepth(centerD);
     vec3 centerN = OctDecode(texture(sampler2D(tSurface, sPoint), uv).rg);
+    vec3 rawCenter = max(texture(sampler2D(tRawGi, sPoint), uv).rgb, vec3(0.0));
 
-    // 5x5 Edge-Stopping Depth + Normal Bilateral Filter (2-texel stride for wide smooth GI)
-    const float kKernel[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
-    vec4 sumGi = vec4(0.0);
-    float sumW = 0.0;
-    vec3 minNb = vec3(1e9);
-    vec3 maxNb = vec3(0.0);
+    // 3x3 neighborhood stats for spatial variance bootstrap & firefly/ghosting clamp
+    vec3 minNb = rawCenter;
+    vec3 maxNb = rawCenter;
+    float spatM1 = 0.0;
+    float spatM2 = 0.0;
+    float spatW = 0.0;
 
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims * 2.0, vec2(0.001), vec2(0.999));
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.001), vec2(0.999));
             float sD = texture(sampler2D(tDepth, sPoint), sUv).r;
             if (sD >= 0.9997) continue;
-
             float sLinZ = LinearizeDepth(sD);
             vec3 sN = OctDecode(texture(sampler2D(tSurface, sPoint), sUv).rg);
-            vec4 sGi = texture(sampler2D(tRawGi, sLinear), sUv);
+            vec3 sGi = max(texture(sampler2D(tRawGi, sPoint), sUv).rgb, vec3(0.0));
 
-            float zDiff = abs(sLinZ - centerLinZ) / max(centerLinZ * 0.14, 0.15);
-            float wZ = exp(-zDiff * zDiff);
-            float wN = pow(max(dot(centerN, sN), 0.0), 12.0);
-            float w = kKernel[dx + 2] * kKernel[dy + 2] * wZ * wN;
-
-            sumGi += sGi * w;
-            sumW += w;
-            if (abs(dx) <= 1 && abs(dy) <= 1) {
-                minNb = min(minNb, sGi.rgb);
-                maxNb = max(maxNb, sGi.rgb);
+            float zDiff = abs(sLinZ - centerLinZ) / max(centerLinZ * 0.14, 0.12);
+            float w = exp(-zDiff * zDiff) * pow(max(dot(centerN, sN), 0.0), 12.0);
+            if (w > 0.05) {
+                minNb = min(minNb, sGi);
+                maxNb = max(maxNb, sGi);
             }
+            float lum = Luma(sGi);
+            spatM1 += lum * w;
+            spatM2 += lum * lum * w;
+            spatW += w;
         }
     }
 
-    vec4 spatialGi = (sumW > 1e-5) ? (sumGi / sumW) : texture(sampler2D(tRawGi, sPoint), uv);
+    float spatialVar = 0.0;
+    if (spatW > 1e-4) {
+        float m1 = spatM1 / spatW;
+        float m2 = spatM2 / spatW;
+        spatialVar = max(m2 - m1 * m1, 0.0);
+    }
 
-    // Temporal accumulation using M14 motion vectors (or camera prevViewProj fallback)
+    // Legacy non-SVGF path (5x5 single-pass bilateral) for live A/B comparison
+    if (pc.useSvgf < 0.5) {
+        const float kKernel[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+        vec3 sumGi = vec3(0.0);
+        float sumW = 0.0;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims * 2.0,
+                                 vec2(0.001), vec2(0.999));
+                float sD = texture(sampler2D(tDepth, sPoint), sUv).r;
+                if (sD >= 0.9997) continue;
+                float sLinZ = LinearizeDepth(sD);
+                vec3 sN = OctDecode(texture(sampler2D(tSurface, sPoint), sUv).rg);
+                vec3 sGi = max(texture(sampler2D(tRawGi, sLinear), sUv).rgb, vec3(0.0));
+                float zDiff = abs(sLinZ - centerLinZ) / max(centerLinZ * 0.14, 0.15);
+                float w = kKernel[dx + 2] * kKernel[dy + 2] * exp(-zDiff * zDiff) *
+                          pow(max(dot(centerN, sN), 0.0), 12.0);
+                sumGi += sGi * w;
+                sumW += w;
+            }
+        }
+        vec3 outGi = (sumW > 1e-5) ? (sumGi / sumW) : rawCenter;
+        float lum = Luma(outGi);
+        imageStore(uOutTemporalGi, gid, vec4(outGi, spatialVar));
+        imageStore(uOutMoments, gid, vec4(lum, lum * lum, 1.0, centerLinZ));
+        return;
+    }
+
+    // M19 SVGF Temporal Reprojection + Moment Variance Estimation
+    float currLum = Luma(rawCenter);
+    vec3 outGi = rawCenter;
+    float outM1 = currLum;
+    float outM2 = currLum * currLum;
+    float histLen = 1.0;
+
     if (pc.historyValid > 0.5 && pc.temporalBlend > 0.01) {
         vec2 prevUv = uv;
         bool validReproj = false;
         if (pc.useVelocity > 0.5) {
             vec2 vel = texture(sampler2D(tVelocity, sLinear), uv).rg;
             prevUv = uv - vel;
-            validReproj = all(greaterThanEqual(prevUv, vec2(0.0))) &&
-                          all(lessThanEqual(prevUv, vec2(1.0)));
+            validReproj = all(greaterThanEqual(prevUv, vec2(0.001))) &&
+                          all(lessThanEqual(prevUv, vec2(0.999)));
         } else {
             vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, centerD, 1.0);
             vec4 wp = uCam.invViewProj * ndc;
@@ -114,21 +159,38 @@ void main() {
             if (prevClip.w > 1e-5) {
                 vec2 prevNdc = prevClip.xy / prevClip.w;
                 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-                validReproj = all(greaterThanEqual(prevUv, vec2(0.0))) &&
-                              all(lessThanEqual(prevUv, vec2(1.0)));
+                validReproj = all(greaterThanEqual(prevUv, vec2(0.001))) &&
+                              all(lessThanEqual(prevUv, vec2(0.999)));
             }
         }
 
         if (validReproj) {
-            vec4 histGi = texture(sampler2D(tPrevGi, sLinear), prevUv);
-            // Soft neighborhood clamp prevents trailing on fast moving emissive lights
-            vec3 margin = (maxNb - minNb) * 0.45 + vec3(0.06);
-            vec3 clampedHist = clamp(histGi.rgb, max(minNb - margin, vec3(0.0)), maxNb + margin);
-            float blend = clamp(pc.temporalBlend, 0.0, 0.88);
-            spatialGi.rgb = mix(spatialGi.rgb, clampedHist, blend);
-            spatialGi.a = mix(spatialGi.a, histGi.a, blend);
+            vec4 prevMoments = texture(sampler2D(tPrevMoments, sLinear), prevUv);
+            float prevLinZ = prevMoments.a;
+            float relZDiff = abs(prevLinZ - centerLinZ) / max(centerLinZ, 0.15);
+            if (prevMoments.b > 0.5 && relZDiff < 0.16) {
+                vec3 prevGi = max(texture(sampler2D(tPrevGi, sLinear), prevUv).rgb, vec3(0.0));
+                // Soft variance-aware neighborhood clamp eliminates emissive trailing
+                vec3 margin = (maxNb - minNb) * 0.55 + vec3(0.05);
+                vec3 clampedPrev = clamp(prevGi, max(minNb - margin, vec3(0.0)), maxNb + margin);
+
+                histLen = min(prevMoments.b + 1.0, 32.0);
+                float minAlpha = clamp(1.0 - pc.temporalBlend, 0.08, 0.50);
+                float alpha = max(1.0 / histLen, minAlpha);
+                float alphaMoments = max(1.0 / histLen, 0.18);
+
+                outGi = mix(clampedPrev, rawCenter, alpha);
+                outM1 = mix(prevMoments.r, currLum, alphaMoments);
+                outM2 = mix(prevMoments.g, currLum * currLum, alphaMoments);
+            }
         }
     }
 
-    imageStore(uOutDenoisedGi, gid, max(spatialGi, vec4(0.0)));
+    float temporalVar = max(outM2 - outM1 * outM1, 0.0);
+    // SVGF disocclusion bootstrap: blend spatial variance when history length < 4
+    float variance = (histLen < 4.0) ? max(temporalVar, spatialVar * (4.0 / max(histLen, 1.0)))
+                                     : temporalVar;
+
+    imageStore(uOutTemporalGi, gid, vec4(max(outGi, vec3(0.0)), clamp(variance, 0.0, 16.0)));
+    imageStore(uOutMoments, gid, vec4(outM1, outM2, histLen, centerLinZ));
 }

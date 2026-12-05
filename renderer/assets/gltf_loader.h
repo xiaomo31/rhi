@@ -38,6 +38,18 @@ struct LoadedMaterial {
     float clearcoatRoughness = 0.0f;
     float transmissionFactor = 0.0f;
     float ior = 1.5f;
+    // M19：KHR_materials_volume / KHR_materials_sheen / KHR_materials_anisotropy / KHR_materials_iridescence
+    float volumeThickness = 0.0f;
+    float volumeAttenuationDistance = 1e6f;
+    float volumeAttenuationColor[3] = {1.0f, 1.0f, 1.0f};
+    float sheenColorFactor[3] = {0.0f, 0.0f, 0.0f};
+    float sheenRoughnessFactor = 0.0f;
+    float anisotropyStrength = 0.0f;
+    float anisotropyRotation = 0.0f;
+    float iridescenceFactor = 0.0f;
+    float iridescenceIor = 1.3f;
+    float iridescenceThicknessMin = 100.0f;
+    float iridescenceThicknessMax = 400.0f;
     AlphaMode alphaMode = AlphaMode::Opaque;
     bool doubleSided = false;
     bool unlit = false;

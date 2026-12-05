@@ -27,10 +27,18 @@ layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOutHdr;
 
 layout(push_constant) uniform GiCompositePC {
     float intensity;
-    float debugGiOnly;
+    float debugGiOnly;  // 0 = composite, 1 = GI bounce debug, 2 = SVGF variance heatmap
     float pad0;
     float pad1;
 } pc;
+
+vec3 VarianceHeatmap(float t) {
+    t = clamp(t, 0.0, 1.0);
+    if (t < 0.25) return mix(vec3(0.05, 0.08, 0.28), vec3(0.05, 0.65, 0.85), t * 4.0);
+    if (t < 0.50) return mix(vec3(0.05, 0.65, 0.85), vec3(0.22, 0.88, 0.42), (t - 0.25) * 4.0);
+    if (t < 0.75) return mix(vec3(0.22, 0.88, 0.42), vec3(0.98, 0.82, 0.16), (t - 0.50) * 4.0);
+    return mix(vec3(0.98, 0.82, 0.16), vec3(0.96, 0.18, 0.18), (t - 0.75) * 4.0);
+}
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -43,10 +51,19 @@ void main() {
 
     if (d >= 0.9997) {
         if (pc.debugGiOnly > 0.5) {
-            imageStore(uOutHdr, gid, vec4(0.02, 0.03, 0.05, 1.0));
+            imageStore(uOutHdr, gid, vec4(0.02, 0.03, 0.06, 1.0));
         } else {
             imageStore(uOutHdr, gid, vec4(lit, 1.0));
         }
+        return;
+    }
+
+    vec4 giSample = texture(sampler2D(tDenoisedGi, sLinear), uv);
+    if (pc.debugGiOnly > 1.5) {
+        // M19 SVGF Variance Diagnostic Heatmap (sqrt(variance) mapped through perceptual ramp)
+        float stdDev = sqrt(max(giSample.a, 0.0));
+        float heatT = clamp(stdDev * 3.5, 0.0, 1.0);
+        imageStore(uOutHdr, gid, vec4(VarianceHeatmap(heatT), 1.0));
         return;
     }
 
@@ -54,8 +71,7 @@ void main() {
     float metallic = clamp(surf.a, 0.0, 1.0);
     // Diffuse GI bounce primarily energizes dielectric / semi-rough surfaces (1 - metallic)
     float diffuseWeight = mix(1.0, 0.15, metallic);
-    vec3 indirectGi = max(texture(sampler2D(tDenoisedGi, sLinear), uv).rgb, vec3(0.0)) *
-                      (pc.intensity * diffuseWeight);
+    vec3 indirectGi = max(giSample.rgb, vec3(0.0)) * (pc.intensity * diffuseWeight);
 
     if (pc.debugGiOnly > 0.5) {
         // Soft-tonemapped visualization of real-time indirect diffuse GI color bleeding

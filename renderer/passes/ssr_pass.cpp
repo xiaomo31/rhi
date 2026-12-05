@@ -158,6 +158,53 @@ rhi::Result SsrPass::Initialize(rhi::Device& device) {
         rtSupported_ = true;
     }
 
+    // 1C. M19 SsrSvgfPass (时域重投影 + 粗糙度自适应方差引导降噪)
+    {
+        r = device.CreateShader(
+            {rhi::ShaderStage::Compute, lang,
+             compiled_shaders::SpvBytes(compiled_shaders::kSsrSvgfCompSpv), "main", "SsrSvgfCS"},
+            svgfCs_);
+        if (!r.ok()) {
+            Shutdown();
+            return r;
+        }
+
+        std::array<rhi::BindingLayoutItem, 11> entries{{
+            {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {3, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {5, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {6, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {7, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {8, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {9, rhi::BindingType::StorageTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {10, rhi::BindingType::StorageTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+        }};
+        r = device.CreateBindingLayout({entries, "SsrSvgfBL"}, svgfBL_);
+        if (!r.ok()) {
+            Shutdown();
+            return r;
+        }
+        std::array<rhi::Handle<rhi::BindingLayout>, 1> sets{svgfBL_};
+        r = device.CreatePipelineLayout({sets, 16, "SsrSvgfPL"}, svgfPL_);
+        if (!r.ok()) {
+            Shutdown();
+            return r;
+        }
+        rhi::PipelineDesc pd{};
+        pd.type = rhi::PipelineType::Compute;
+        pd.computeShader = svgfCs_;
+        pd.layout = svgfPL_;
+        pd.debugName = "SsrSvgfPSO";
+        r = device.CreatePipeline(pd, svgfPipeline_);
+        if (!r.ok()) {
+            Shutdown();
+            return r;
+        }
+    }
+
     // 2. SsrCompositePass (ssr_composite.comp)
     {
         r = device.CreateShader(
@@ -208,8 +255,31 @@ rhi::Result SsrPass::Initialize(rhi::Device& device) {
     return rhi::Result::Success();
 }
 
+void SsrPass::DestroySvgfTargets() {
+    if (!device_) return;
+    auto destroyIf = [this](auto& h) {
+        if (h.IsValid()) {
+            (void)device_->Destroy(h);
+            h = {};
+        }
+    };
+    for (auto& s : svgfHistory_) {
+        destroyIf(s.view);
+        destroyIf(s.texture);
+        s.initializedOnce = false;
+    }
+    for (auto& m : svgfMoments_) {
+        destroyIf(m.view);
+        destroyIf(m.texture);
+        m.initializedOnce = false;
+    }
+    svgfW_ = 0;
+    svgfH_ = 0;
+}
+
 void SsrPass::Shutdown() {
     if (!device_) return;
+    DestroySvgfTargets();
     auto destroyIf = [this](auto& h) {
         if (h.IsValid()) {
             (void)device_->Destroy(h);
@@ -220,6 +290,10 @@ void SsrPass::Shutdown() {
     destroyIf(compPL_);
     destroyIf(compBL_);
     destroyIf(compCs_);
+    destroyIf(svgfPipeline_);
+    destroyIf(svgfPL_);
+    destroyIf(svgfBL_);
+    destroyIf(svgfCs_);
     destroyIf(traceRtPipeline_);
     destroyIf(traceRtPL_);
     destroyIf(traceRtBL_);
@@ -334,6 +408,106 @@ rhi::Result SsrPass::RecordTrace(
     cmd.SetBindingSet(0, bs);
     cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));
     cmd.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    return rhi::Result::Success();
+}
+
+rhi::Result SsrPass::EnsureSvgfTargets(uint32_t width, uint32_t height, bool& outResized) {
+    outResized = false;
+    if (!supported_ || !device_ || !svgfPipeline_.IsValid()) return rhi::Result::Success();
+    const uint32_t w = std::max<uint32_t>(1u, width);
+    const uint32_t h = std::max<uint32_t>(1u, height);
+    if (w == svgfW_ && h == svgfH_ && svgfHistory_[0].texture.IsValid() &&
+        svgfMoments_[0].texture.IsValid()) {
+        return rhi::Result::Success();
+    }
+
+    DestroySvgfTargets();
+    outResized = true;
+
+    rhi::TextureDesc td{};
+    td.type = rhi::TextureType::Texture2D;
+    td.format = rhi::Format::RGBA16Float;
+    td.extent = {w, h, 1};
+    td.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+    td.memory = rhi::MemoryType::GpuOnly;
+
+    for (uint32_t i = 0; i < 2; ++i) {
+        td.debugName = (i == 0) ? "SsrSvgfHist_A" : "SsrSvgfHist_B";
+        rhi::Result r = device_->CreateTexture(td, svgfHistory_[i].texture);
+        if (!r.ok()) return r;
+        r = device_->CreateTextureView(
+            {svgfHistory_[i].texture, rhi::TextureViewType::Texture2D, rhi::Format::RGBA16Float},
+            svgfHistory_[i].view);
+        if (!r.ok()) return r;
+        svgfHistory_[i].initializedOnce = false;
+
+        td.debugName = (i == 0) ? "SsrSvgfMoments_A" : "SsrSvgfMoments_B";
+        r = device_->CreateTexture(td, svgfMoments_[i].texture);
+        if (!r.ok()) return r;
+        r = device_->CreateTextureView(
+            {svgfMoments_[i].texture, rhi::TextureViewType::Texture2D, rhi::Format::RGBA16Float},
+            svgfMoments_[i].view);
+        if (!r.ok()) return r;
+        svgfMoments_[i].initializedOnce = false;
+    }
+
+    svgfW_ = w;
+    svgfH_ = h;
+    return rhi::Result::Success();
+}
+
+rhi::Result SsrPass::RecordSvgfDenoise(
+    rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
+    rhi::Handle<rhi::Buffer> cameraUbo, rhi::Handle<rhi::TextureView> ssrRawView,
+    rhi::Handle<rhi::TextureView> depthView, rhi::Handle<rhi::TextureView> surfaceView,
+    rhi::Handle<rhi::TextureView> velocityView, rhi::Handle<rhi::TextureView> fallbackZeroView,
+    uint32_t prevSlot, uint32_t currSlot, bool historyValid, float temporalBlend) const {
+    if (!supported_ || !svgfPipeline_.IsValid() || !svgfHistory_[currSlot & 1u].view.IsValid() ||
+        !svgfMoments_[currSlot & 1u].view.IsValid()) {
+        return rhi::Result::Success();
+    }
+
+    const rhi::Handle<rhi::TextureView> prevReflView =
+        historyValid ? svgfHistory_[prevSlot & 1u].view : fallbackZeroView;
+    const rhi::Handle<rhi::TextureView> prevMomView =
+        historyValid ? svgfMoments_[prevSlot & 1u].view : fallbackZeroView;
+    const bool hasVel = velocityView.IsValid();
+    const rhi::Handle<rhi::TextureView> velBind = hasVel ? velocityView : fallbackZeroView;
+
+    std::array<rhi::BindingItem, 11> items{};
+    items[0].binding = 0;
+    items[0].buffer = cameraUbo;
+    items[1].binding = 1;
+    items[1].textureView = ssrRawView;
+    items[2].binding = 2;
+    items[2].textureView = prevReflView;
+    items[3].binding = 3;
+    items[3].textureView = prevMomView;
+    items[4].binding = 4;
+    items[4].textureView = depthView;
+    items[5].binding = 5;
+    items[5].textureView = surfaceView;
+    items[6].binding = 6;
+    items[6].textureView = velBind;
+    items[7].binding = 7;
+    items[7].sampler = linearSampler_;
+    items[8].binding = 8;
+    items[8].sampler = pointSampler_;
+    items[9].binding = 9;
+    items[9].textureView = svgfHistory_[currSlot & 1u].view;
+    items[10].binding = 10;
+    items[10].textureView = svgfMoments_[currSlot & 1u].view;
+
+    rhi::Handle<rhi::BindingSet> bs{};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
+    rhi::Result r = descriptorCache.AcquireStageSplitSet({svgfBL_, items, "SsrSvgfBS"}, hint, bs);
+    if (!r.ok()) return r;
+
+    const float pc[4] = {historyValid ? 1.0f : 0.0f, hasVel ? 1.0f : 0.0f, temporalBlend, 0.0f};
+    cmd.SetPipeline(svgfPipeline_);
+    cmd.SetBindingSet(0, bs);
+    cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));
+    cmd.Dispatch((svgfW_ + 7u) / 8u, (svgfH_ + 7u) / 8u, 1u);
     return rhi::Result::Success();
 }
 

@@ -54,7 +54,8 @@ enum class DebugViewMode : uint32_t {
     GlobalIllumination = 12,
     DepthOfField = 13,
     RtReflections = 14,
-    Count = 15,
+    SvgfVariance = 15,
+    Count = 16,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -74,6 +75,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::GlobalIllumination: return "GI";
         case DebugViewMode::DepthOfField: return "DOF-COC";
         case DebugViewMode::RtReflections: return "RT-REFL";
+        case DebugViewMode::SvgfVariance: return "VARIANCE";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -199,6 +201,9 @@ struct SceneRendererConfig {
     float sunAzimuthDeg = 45.0f;
     float sunElevationDeg = 53.4f;
 
+    // M19：SVGF 方差引导时空降噪（GI 3 级 À-Trous Wavelet + 混合 RT 反射时域方差降噪）
+    bool enableSvgf = true;
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -318,6 +323,9 @@ struct SceneRendererStats {
     bool localLightShadowsActive = false;
     bool localLightShadowRayQueryActive = false;
     uint32_t activeLocalShadowLightCount = 0;
+    // M19：SVGF 方差引导时空降噪与高阶材质扩展统计
+    bool svgfActive = false;
+    uint32_t advancedPbrMaterialCount = 0;
 };
 
 // 新一代端到端场景渲染器：
@@ -435,6 +443,10 @@ public:
     bool IsRtReflectionsActive() const noexcept { return rtReflectionsActive_; }
     bool IsLocalLightShadowsActive() const noexcept { return localLightShadowsActive_; }
 
+    // M19：运行期零重建即时开关 SVGF 方差引导时空降噪（GI + 混合 RT 反射）
+    void SetSvgfEnabled(bool enabled) noexcept;
+    bool IsSvgfActive() const noexcept { return svgfActive_; }
+
     // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
     void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
     void SetIblIntensity(float intensity) noexcept;
@@ -543,6 +555,7 @@ private:
     bool dofActive_ = false;
     bool rtReflectionsActive_ = false;
     bool localLightShadowsActive_ = false;
+    bool svgfActive_ = true;
     uint32_t activeLocalShadowLightCount_ = 0;
     bool localShadowModeWasRt_ = false;
     float currentRenderScale_ = 1.0f;
@@ -553,9 +566,12 @@ private:
     bool useSurfaceMrt_ = false;
     bool giHistoryValid_ = false;
     uint32_t currGiSlot_ = 0;
+    bool ssrSvgfHistoryValid_ = false;
+    uint32_t currSsrSvgfSlot_ = 0;
     bool hasTransmissiveMaterials_ = false;
     uint32_t clearcoatMaterialCount_ = 0;
     uint32_t transmissiveInstanceCount_ = 0;
+    uint32_t advancedPbrMaterialCount_ = 0;
     bool prevVertexValid_ = false;
     bool volFogHistoryValid_ = false;
     uint32_t currVolFogSlot_ = 0;

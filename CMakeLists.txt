@@ -114,7 +114,8 @@ foreach(test_name
     test_m14_volumetric_motion_vectors
     test_m15_gi_clearcoat_transmission
     test_m16_cinematic_postprocess
-    test_m17_hybrid_rt_reflections_local_shadows)
+    test_m17_hybrid_rt_reflections_local_shadows
+    test_m19_svgf_advanced_materials)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

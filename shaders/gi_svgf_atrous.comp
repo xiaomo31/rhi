@@ -1,0 +1,116 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tInputGi;  // rgb = GI, a = variance
+layout(set = 0, binding = 2) uniform texture2D tDepth;
+layout(set = 0, binding = 3) uniform texture2D tSurface;
+layout(set = 0, binding = 4) uniform sampler sPoint;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutGi;
+
+layout(push_constant) uniform AtrousPC {
+    float stepSize;   // 1.0, 2.0, 4.0
+    float phiColor;   // variance-scaled luminance edge-stopping (e.g. 4.0)
+    float phiNormal;  // normal exponent (e.g. 24.0)
+    float phiDepth;   // depth edge sensitivity (e.g. 1.0)
+} pc;
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+float LinearizeDepth(float d) {
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+float Luma(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutGi);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+    float centerD = texture(sampler2D(tDepth, sPoint), uv).r;
+    if (centerD >= 0.9997) {
+        imageStore(uOutGi, gid, vec4(0.0));
+        return;
+    }
+
+    vec4 centerSample = texture(sampler2D(tInputGi, sPoint), uv);
+    float centerLinZ = LinearizeDepth(centerD);
+    vec3 centerN = OctDecode(texture(sampler2D(tSurface, sPoint), uv).rg);
+    float centerL = Luma(centerSample.rgb);
+
+    // 3x3 Gaussian pre-filter of variance (SVGF Section 4.2) for stable sigma_l
+    const float kGauss3[3] = float[3](0.25, 0.5, 0.25);
+    float filteredVar = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 vUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.001), vec2(0.999));
+            float v = max(texture(sampler2D(tInputGi, sPoint), vUv).a, 0.0);
+            filteredVar += v * kGauss3[dx + 1] * kGauss3[dy + 1];
+        }
+    }
+
+    float sigmaL = pc.phiColor * sqrt(max(filteredVar, 0.0) + 1e-4) + 0.025;
+    float sigmaZ = max(pc.phiDepth * max(centerLinZ * 0.08, 0.06) * pc.stepSize, 1e-3);
+
+    vec3 sumColor = centerSample.rgb;
+    float sumVar = max(centerSample.a, 0.0);
+    float sumW = 1.0;
+
+    // 3x3 À-Trous Wavelet tap (stepSize = 1, 2, 4 -> effective 15x15 radius across 3 passes)
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims * pc.stepSize,
+                             vec2(0.001), vec2(0.999));
+            float sD = texture(sampler2D(tDepth, sPoint), sUv).r;
+            if (sD >= 0.9997) continue;
+
+            float sLinZ = LinearizeDepth(sD);
+            vec3 sN = OctDecode(texture(sampler2D(tSurface, sPoint), sUv).rg);
+            vec4 sGi = texture(sampler2D(tInputGi, sPoint), sUv);
+            float sL = Luma(sGi.rgb);
+
+            float wZ = exp(-abs(sLinZ - centerLinZ) / sigmaZ);
+            float wN = pow(max(dot(centerN, sN), 0.0), pc.phiNormal);
+            float wL = exp(-abs(sL - centerL) / sigmaL);
+            float w = kGauss3[dx + 1] * kGauss3[dy + 1] * 4.0 * wZ * wN * wL;
+
+            sumColor += sGi.rgb * w;
+            sumVar += max(sGi.a, 0.0) * (w * w);
+            sumW += w;
+        }
+    }
+
+    vec3 outColor = sumColor / max(sumW, 1e-5);
+    float outVar = sumVar / max(sumW * sumW, 1e-5);
+    imageStore(uOutGi, gid, vec4(max(outColor, vec3(0.0)), clamp(outVar, 0.0, 16.0)));
+}

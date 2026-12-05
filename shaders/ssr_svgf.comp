@@ -1,0 +1,196 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tRawSsr;
+layout(set = 0, binding = 2) uniform texture2D tPrevSsr;
+layout(set = 0, binding = 3) uniform texture2D tPrevMoments;  // r=m1, g=m2, b=histLen, a=prevLinZ
+layout(set = 0, binding = 4) uniform texture2D tDepth;
+layout(set = 0, binding = 5) uniform texture2D tSurface;
+layout(set = 0, binding = 6) uniform texture2D tVelocity;
+layout(set = 0, binding = 7) uniform sampler sLinear;
+layout(set = 0, binding = 8) uniform sampler sPoint;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D uOutSsr;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D uOutMoments;
+
+layout(push_constant) uniform SsrSvgfPC {
+    float historyValid;
+    float useVelocity;
+    float temporalBlend;
+    float pad;
+} pc;
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+float LinearizeDepth(float d) {
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+float Luma(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutSsr);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+    float centerD = texture(sampler2D(tDepth, sPoint), uv).r;
+    if (centerD >= 0.9998) {
+        imageStore(uOutSsr, gid, vec4(0.0));
+        imageStore(uOutMoments, gid, vec4(0.0));
+        return;
+    }
+
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    vec3 centerN = OctDecode(surf.rg);
+    float roughness = clamp(surf.b, 0.04, 1.0);
+    float centerLinZ = LinearizeDepth(centerD);
+    vec4 rawCenter = texture(sampler2D(tRawSsr, sPoint), uv);
+
+    // 1. Variance-guided roughness-adaptive 3x3 spatial pre-filter (keeps mirror sharp, smooths glossy RT noise)
+    float stepScale = mix(0.75, 2.5, clamp(roughness * 1.8, 0.0, 1.0));
+    const float kG[3] = float[3](0.25, 0.5, 0.25);
+
+    vec3 minNb = rawCenter.rgb;
+    vec3 maxNb = rawCenter.rgb;
+    float m1Sum = 0.0;
+    float m2Sum = 0.0;
+    float statW = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims * stepScale,
+                             vec2(0.001), vec2(0.999));
+            float sD = texture(sampler2D(tDepth, sPoint), sUv).r;
+            if (sD >= 0.9998) continue;
+            float sLinZ = LinearizeDepth(sD);
+            vec3 sN = OctDecode(texture(sampler2D(tSurface, sPoint), sUv).rg);
+            vec4 sRefl = texture(sampler2D(tRawSsr, sPoint), sUv);
+
+            float zDiff = abs(sLinZ - centerLinZ) / max(centerLinZ * 0.12, 0.08);
+            float w = exp(-zDiff * zDiff) * pow(max(dot(centerN, sN), 0.0), 24.0);
+            if (w > 0.05) {
+                minNb = min(minNb, sRefl.rgb);
+                maxNb = max(maxNb, sRefl.rgb);
+            }
+            float lum = Luma(sRefl.rgb);
+            m1Sum += lum * w;
+            m2Sum += lum * lum * w;
+            statW += w;
+        }
+    }
+
+    float spatialVar = 0.0;
+    if (statW > 1e-4) {
+        float m1 = m1Sum / statW;
+        float m2 = m2Sum / statW;
+        spatialVar = max(m2 - m1 * m1, 0.0);
+    }
+
+    float centerL = Luma(rawCenter.rgb);
+    float sigmaL = mix(0.35, 3.5, clamp(roughness * 2.0, 0.0, 1.0)) * sqrt(spatialVar + 1e-4) + 0.03;
+
+    vec3 filtRgb = rawCenter.rgb;
+    float filtConf = rawCenter.a;
+    float filtW = 1.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims * stepScale,
+                             vec2(0.001), vec2(0.999));
+            float sD = texture(sampler2D(tDepth, sPoint), sUv).r;
+            if (sD >= 0.9998) continue;
+            float sLinZ = LinearizeDepth(sD);
+            vec3 sN = OctDecode(texture(sampler2D(tSurface, sPoint), sUv).rg);
+            vec4 sRefl = texture(sampler2D(tRawSsr, sLinear), sUv);
+            float sL = Luma(sRefl.rgb);
+
+            float wZ = exp(-abs(sLinZ - centerLinZ) / max(centerLinZ * 0.08, 0.05));
+            float wN = pow(max(dot(centerN, sN), 0.0), 32.0);
+            float wL = exp(-abs(sL - centerL) / sigmaL);
+            float w = kG[dx + 1] * kG[dy + 1] * 4.0 * wZ * wN * wL;
+            filtRgb += sRefl.rgb * w;
+            filtConf += sRefl.a * w;
+            filtW += w;
+        }
+    }
+    vec4 spatialRefl = vec4(filtRgb / max(filtW, 1e-5), clamp(filtConf / max(filtW, 1e-5), 0.0, 1.0));
+
+    // 2. Temporal accumulation with depth disocclusion & roughness-aware history clamping
+    float currLum = Luma(spatialRefl.rgb);
+    float outM1 = currLum;
+    float outM2 = currLum * currLum;
+    float histLen = 1.0;
+    vec4 outRefl = spatialRefl;
+
+    if (pc.historyValid > 0.5 && pc.temporalBlend > 0.01) {
+        vec2 prevUv = uv;
+        bool validReproj = false;
+        if (pc.useVelocity > 0.5) {
+            vec2 vel = texture(sampler2D(tVelocity, sLinear), uv).rg;
+            prevUv = uv - vel;
+            validReproj = all(greaterThanEqual(prevUv, vec2(0.001))) &&
+                          all(lessThanEqual(prevUv, vec2(0.999)));
+        } else {
+            vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, centerD, 1.0);
+            vec4 wp = uCam.invViewProj * ndc;
+            vec3 worldPos = wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+            vec4 prevClip = uCam.prevViewProj * vec4(worldPos, 1.0);
+            if (prevClip.w > 1e-5) {
+                vec2 prevNdc = prevClip.xy / prevClip.w;
+                prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+                validReproj = all(greaterThanEqual(prevUv, vec2(0.001))) &&
+                              all(lessThanEqual(prevUv, vec2(0.999)));
+            }
+        }
+
+        if (validReproj) {
+            vec4 prevMom = texture(sampler2D(tPrevMoments, sLinear), prevUv);
+            float relZDiff = abs(prevMom.a - centerLinZ) / max(centerLinZ, 0.15);
+            if (prevMom.b > 0.5 && relZDiff < 0.12) {
+                vec4 prevRefl = texture(sampler2D(tPrevSsr, sLinear), prevUv);
+                vec3 margin = (maxNb - minNb) * mix(0.25, 0.65, roughness) + vec3(0.04);
+                vec3 clampedPrev = clamp(prevRefl.rgb, max(minNb - margin, vec3(0.0)), maxNb + margin);
+
+                histLen = min(prevMom.b + 1.0, 24.0);
+                // Smooth reflections converge faster to avoid glossy parallax lag
+                float maxBlend = mix(0.60, pc.temporalBlend, clamp(roughness * 2.2, 0.0, 1.0));
+                float alpha = max(1.0 / histLen, 1.0 - maxBlend);
+                outRefl.rgb = mix(clampedPrev, spatialRefl.rgb, alpha);
+                outRefl.a = mix(prevRefl.a, spatialRefl.a, alpha);
+                outM1 = mix(prevMom.r, currLum, max(alpha, 0.18));
+                outM2 = mix(prevMom.g, currLum * currLum, max(alpha, 0.18));
+            }
+        }
+    }
+
+    imageStore(uOutSsr, gid, vec4(max(outRefl.rgb, vec3(0.0)), clamp(outRefl.a, 0.0, 1.0)));
+    imageStore(uOutMoments, gid, vec4(outM1, outM2, histLen, centerLinZ));
+}

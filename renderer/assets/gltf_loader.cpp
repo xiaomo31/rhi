@@ -1225,6 +1225,67 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                         mat.ior = std::clamp(static_cast<float>(iv->AsNumber(1.5)), 1.0f, 2.5f);
                     }
                 }
+                if (const JsonValue* vol = exts->Find("KHR_materials_volume");
+                    vol && vol->IsObject()) {
+                    if (const JsonValue* th = vol->Find("thicknessFactor")) {
+                        mat.volumeThickness =
+                            std::max(0.0f, static_cast<float>(th->AsNumber(0.0)));
+                    }
+                    if (const JsonValue* ad = vol->Find("attenuationDistance")) {
+                        mat.volumeAttenuationDistance =
+                            std::max(1e-3f, static_cast<float>(ad->AsNumber(1e6)));
+                    }
+                    if (const JsonValue* ac = vol->Find("attenuationColor");
+                        ac && ac->IsArray() && ac->AsArray().size() >= 3) {
+                        for (size_t c = 0; c < 3; ++c) {
+                            mat.volumeAttenuationColor[c] = std::clamp(
+                                static_cast<float>(ac->AsArray()[c].AsNumber(1.0)), 0.0f, 1.0f);
+                        }
+                    }
+                }
+                if (const JsonValue* sh = exts->Find("KHR_materials_sheen");
+                    sh && sh->IsObject()) {
+                    if (const JsonValue* sc = sh->Find("sheenColorFactor");
+                        sc && sc->IsArray() && sc->AsArray().size() >= 3) {
+                        for (size_t c = 0; c < 3; ++c) {
+                            mat.sheenColorFactor[c] = std::clamp(
+                                static_cast<float>(sc->AsArray()[c].AsNumber(0.0)), 0.0f, 1.0f);
+                        }
+                    }
+                    if (const JsonValue* sr = sh->Find("sheenRoughnessFactor")) {
+                        mat.sheenRoughnessFactor =
+                            std::clamp(static_cast<float>(sr->AsNumber(0.0)), 0.0f, 1.0f);
+                    }
+                }
+                if (const JsonValue* an = exts->Find("KHR_materials_anisotropy");
+                    an && an->IsObject()) {
+                    if (const JsonValue* ast = an->Find("anisotropyStrength")) {
+                        mat.anisotropyStrength =
+                            std::clamp(static_cast<float>(ast->AsNumber(0.0)), 0.0f, 1.0f);
+                    }
+                    if (const JsonValue* arot = an->Find("anisotropyRotation")) {
+                        mat.anisotropyRotation = static_cast<float>(arot->AsNumber(0.0));
+                    }
+                }
+                if (const JsonValue* ir = exts->Find("KHR_materials_iridescence");
+                    ir && ir->IsObject()) {
+                    if (const JsonValue* irf = ir->Find("iridescenceFactor")) {
+                        mat.iridescenceFactor =
+                            std::clamp(static_cast<float>(irf->AsNumber(0.0)), 0.0f, 1.0f);
+                    }
+                    if (const JsonValue* iri = ir->Find("iridescenceIor")) {
+                        mat.iridescenceIor =
+                            std::clamp(static_cast<float>(iri->AsNumber(1.3)), 1.0f, 2.5f);
+                    }
+                    if (const JsonValue* tmin = ir->Find("iridescenceThicknessMinimum")) {
+                        mat.iridescenceThicknessMin =
+                            std::clamp(static_cast<float>(tmin->AsNumber(100.0)), 0.0f, 1200.0f);
+                    }
+                    if (const JsonValue* tmax = ir->Find("iridescenceThicknessMaximum")) {
+                        mat.iridescenceThicknessMax =
+                            std::clamp(static_cast<float>(tmax->AsNumber(400.0)), 0.0f, 1200.0f);
+                    }
+                }
             }
             outAsset.materials.push_back(std::move(mat));
         }

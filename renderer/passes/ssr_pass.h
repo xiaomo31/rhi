@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 #include "rhi/core/rhi.h"
@@ -35,6 +36,37 @@ public:
 
     bool IsSupported() const noexcept { return supported_; }
     bool IsRtReflectionSupported() const noexcept { return rtSupported_; }
+    bool IsSvgfSupported() const noexcept { return svgfPipeline_.IsValid(); }
+
+    // M19：确保 SSR/RT 反射 SVGF 双份乒乓历史与矩纹理就绪
+    [[nodiscard]] rhi::Result EnsureSvgfTargets(uint32_t width, uint32_t height, bool& outResized);
+    rhi::Handle<rhi::Texture> GetSvgfHistoryTexture(uint32_t slot) const noexcept {
+        return svgfHistory_[slot & 1u].texture;
+    }
+    rhi::Handle<rhi::TextureView> GetSvgfHistoryView(uint32_t slot) const noexcept {
+        return svgfHistory_[slot & 1u].view;
+    }
+    rhi::Handle<rhi::Texture> GetSvgfMomentsTexture(uint32_t slot) const noexcept {
+        return svgfMoments_[slot & 1u].texture;
+    }
+    rhi::Handle<rhi::TextureView> GetSvgfMomentsView(uint32_t slot) const noexcept {
+        return svgfMoments_[slot & 1u].view;
+    }
+    bool IsSvgfSlotInitialized(uint32_t slot) const noexcept {
+        return svgfHistory_[slot & 1u].initializedOnce;
+    }
+    void MarkSvgfSlotInitialized(uint32_t slot) noexcept {
+        svgfHistory_[slot & 1u].initializedOnce = true;
+        svgfMoments_[slot & 1u].initializedOnce = true;
+    }
+
+    [[nodiscard]] rhi::Result RecordSvgfDenoise(
+        rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
+        rhi::Handle<rhi::Buffer> cameraUbo, rhi::Handle<rhi::TextureView> ssrRawView,
+        rhi::Handle<rhi::TextureView> depthView, rhi::Handle<rhi::TextureView> surfaceView,
+        rhi::Handle<rhi::TextureView> velocityView, rhi::Handle<rhi::TextureView> fallbackZeroView,
+        uint32_t prevSlot, uint32_t currSlot, bool historyValid,
+        float temporalBlend = 0.84f) const;
 
     [[nodiscard]] rhi::Result RecordTrace(
         rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
@@ -54,9 +86,21 @@ public:
         bool debugSsrOnly = false) const;
 
 private:
+    struct SvgfSlot {
+        rhi::Handle<rhi::Texture> texture{};
+        rhi::Handle<rhi::TextureView> view{};
+        bool initializedOnce = false;
+    };
+
+    void DestroySvgfTargets();
+
     rhi::Device* device_ = nullptr;
     bool supported_ = false;
     bool rtSupported_ = false;
+    uint32_t svgfW_ = 0;
+    uint32_t svgfH_ = 0;
+    std::array<SvgfSlot, 2> svgfHistory_{};
+    std::array<SvgfSlot, 2> svgfMoments_{};
 
     rhi::Handle<rhi::Sampler> linearSampler_{};
     rhi::Handle<rhi::Sampler> pointSampler_{};
@@ -70,6 +114,11 @@ private:
     rhi::Handle<rhi::BindingLayout> traceRtBL_{};
     rhi::Handle<rhi::PipelineLayout> traceRtPL_{};
     rhi::Handle<rhi::Pipeline> traceRtPipeline_{};
+
+    rhi::Handle<rhi::Shader> svgfCs_{};
+    rhi::Handle<rhi::BindingLayout> svgfBL_{};
+    rhi::Handle<rhi::PipelineLayout> svgfPL_{};
+    rhi::Handle<rhi::Pipeline> svgfPipeline_{};
 
     rhi::Handle<rhi::Shader> compCs_{};
     rhi::Handle<rhi::BindingLayout> compBL_{};

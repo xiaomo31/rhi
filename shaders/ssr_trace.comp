@@ -46,6 +46,9 @@ struct PbrMaterialGpu {
     vec4 emissiveAndScales;
     vec4 occlusionAndAlpha;
     vec4 clearcoatAndTransmission;
+    vec4 volumeAttenuation;
+    vec4 sheenColorAndRough;
+    vec4 iridescenceAndAniso;
 };
 
 layout(set = 0, binding = 8) uniform accelerationStructureEXT uSceneTlas;

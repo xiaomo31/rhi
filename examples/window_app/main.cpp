@@ -54,6 +54,7 @@ constexpr uint32_t kKeyU = 'U';
 constexpr uint32_t kKeyR = 'R';
 constexpr uint32_t kKeyL = 'L';
 constexpr uint32_t kKeyH = 'H';
+constexpr uint32_t kKeyK = 'K';
 
 bool FileExistsReadable(const std::string& path) {
     if (path.empty()) return false;
@@ -104,6 +105,9 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "rt-refl" || s == "rtrefl" || s == "rtr") {
         return renderer::DebugViewMode::RtReflections;
     }
+    if (s == "variance" || s == "svgf" || s == "var") {
+        return renderer::DebugViewMode::SvgfVariance;
+    }
     return renderer::DebugViewMode::Final;
 }
 
@@ -150,6 +154,7 @@ struct AppInputTracker {
     bool cycleRenderScaleRequested = false;
     bool toggleRtReflRequested = false;
     bool toggleLocalShadowRequested = false;
+    bool toggleSvgfRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -190,6 +195,7 @@ struct AppInputTracker {
         cycleRenderScaleRequested = false;
         toggleRtReflRequested = false;
         toggleLocalShadowRequested = false;
+        toggleSvgfRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -255,6 +261,8 @@ struct AppInputTracker {
                         toggleRtReflRequested = true;
                     } else if (down && !ev.isRepeat && (ev.keyCode == kKeyL || ev.keyCode == 'l')) {
                         toggleLocalShadowRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyK || ev.keyCode == 'k')) {
+                        toggleSvgfRequested = true;
                     }
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
@@ -466,6 +474,7 @@ int main(int argc, char** argv) {
     bool cliRtReflections = false;
     bool cliLocalShadows = false;
     bool cliPreferLocalAtlas = false;
+    bool cliSvgf = true;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -580,6 +589,10 @@ int main(int argc, char** argv) {
             cliClusteredLights = true;
             cliLocalShadows = true;
             cliPreferLocalAtlas = true;
+        } else if (arg == "--svgf") {
+            cliSvgf = true;
+        } else if (arg == "--no-svgf") {
+            cliSvgf = false;
         } else if (arg == "--cinematic") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
@@ -617,10 +630,10 @@ int main(int argc, char** argv) {
                          "[--gi] [--gi-intensity <f>] [--motion-blur] [--dof] [--dof-focus <m>] [--dof-range <m>] "
                          "[--render-scale <0.5..1.0>] [--drs] [--tonemap <aces|agx|agx-punchy>] "
                          "[--lut <neutral|warm|teal-orange|noir>] [--chromatic <f>] [--film-grain <f>] "
-                         "[--rt-reflections] [--local-shadows] [--prefer-local-atlas] "
+                         "[--rt-reflections] [--local-shadows] [--prefer-local-atlas] [--svgf|--no-svgf] "
                          "[--preset <json>] [--ui|--no-ui] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "Tab/H=Toggle Interactive Debug UI, O/Space=Toggle Auto-Orbit, "
@@ -809,6 +822,7 @@ int main(int argc, char** argv) {
     sceneCfg.enableRtReflections = cliRtReflections;
     sceneCfg.enableLocalLightShadows = cliLocalShadows;
     sceneCfg.preferLocalShadowAtlas = cliPreferLocalAtlas;
+    sceneCfg.enableSvgf = cliSvgf;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -996,33 +1010,42 @@ int main(int argc, char** argv) {
             if (debugUi.BeginPanel("inspector", "RHI INSPECTOR [TAB/H]", panelDefaultX,
                                    panelDefaultY, panelW, panelMaxH)) {
                 if (debugUi.Section("sec_scene", "SCENE & ASSETS", false)) {
-                    const int assetRow1 = debugUi.ButtonRow2(
+                    const int assetRow0 = debugUi.ButtonRow2(
+                        "btn_adv_mats", "ADV MATS",
+                        sceneCfg.gltfModelPath.find("advanced_pbr") != std::string::npos,
                         "btn_gi_glass", "GI+GLASS",
-                        sceneCfg.gltfModelPath.find("gi_clearcoat") != std::string::npos,
-                        "btn_robot", "ANIM ROBOT",
-                        sceneCfg.gltfModelPath.find("animated_robot") != std::string::npos);
-                    if (assetRow1 == 1 &&
-                        FileExistsReadable("assets/models/gi_clearcoat_glass_showcase.glb")) {
+                        sceneCfg.gltfModelPath.find("gi_clearcoat") != std::string::npos);
+                    if (assetRow0 == 1 &&
+                        FileExistsReadable("assets/models/advanced_pbr_materials_showcase.glb")) {
+                        sceneCfg.gltfModelPath = "assets/models/advanced_pbr_materials_showcase.glb";
+                        rebuildRequested = true;
+                        debugUi.ShowToast("SCENE: ADVANCED PBR MATERIALS");
+                    } else if (assetRow0 == 2 &&
+                               FileExistsReadable("assets/models/gi_clearcoat_glass_showcase.glb")) {
                         sceneCfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
                         rebuildRequested = true;
                         debugUi.ShowToast("SCENE: GI+GLASS SHOWCASE");
-                    } else if (assetRow1 == 2 &&
-                               FileExistsReadable("assets/models/animated_robot_showcase.glb")) {
+                    }
+
+                    const int assetRow1 = debugUi.ButtonRow2(
+                        "btn_robot", "ANIM ROBOT",
+                        sceneCfg.gltfModelPath.find("animated_robot") != std::string::npos,
+                        "btn_pbr", "PBR SCENE",
+                        sceneCfg.gltfModelPath.find("pbr_showcase") != std::string::npos);
+                    if (assetRow1 == 1 &&
+                        FileExistsReadable("assets/models/animated_robot_showcase.glb")) {
                         sceneCfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
                         rebuildRequested = true;
                         debugUi.ShowToast("SCENE: ANIMATED ROBOT");
-                    }
-
-                    const int assetRow2 = debugUi.ButtonRow2(
-                        "btn_pbr", "PBR SCENE",
-                        sceneCfg.gltfModelPath.find("pbr_showcase") != std::string::npos,
-                        "btn_proc", "PROCEDURAL", sceneCfg.gltfModelPath.empty());
-                    if (assetRow2 == 1 &&
-                        FileExistsReadable("assets/models/pbr_showcase.glb")) {
+                    } else if (assetRow1 == 2 &&
+                               FileExistsReadable("assets/models/pbr_showcase.glb")) {
                         sceneCfg.gltfModelPath = "assets/models/pbr_showcase.glb";
                         rebuildRequested = true;
                         debugUi.ShowToast("SCENE: PBR SHOWCASE");
-                    } else if (assetRow2 == 2) {
+                    }
+
+                    if (debugUi.Button("btn_proc", "PROCEDURAL CUBES",
+                                       sceneCfg.gltfModelPath.empty())) {
                         sceneCfg.gltfModelPath.clear();
                         rebuildRequested = true;
                         debugUi.ShowToast("SCENE: PROCEDURAL CUBES");
@@ -1116,6 +1139,12 @@ int main(int argc, char** argv) {
                         if (!sceneRenderer->SetLocalLightShadowsEnabled(locShdOn)) {
                             rebuildRequested = true;
                         }
+                    }
+                    bool svgfOn = sceneRenderer->IsSvgfActive();
+                    if (debugUi.Checkbox("chk_svgf", "SVGF Denoiser [K]", &svgfOn)) {
+                        sceneCfg.enableSvgf = svgfOn;
+                        sceneRenderer->SetSvgfEnabled(svgfOn);
+                        debugUi.ShowToast(svgfOn ? "SVGF DENOISER: ON" : "SVGF DENOISER: OFF");
                     }
                 }
 
@@ -1450,6 +1479,13 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] Local Light Shadows: "
                       << (sceneRenderer->IsLocalLightShadowsActive() ? "ON" : "OFF") << "\n";
         }
+        if (inputTracker.toggleSvgfRequested) {
+            sceneCfg.enableSvgf = !sceneCfg.enableSvgf;
+            sceneRenderer->SetSvgfEnabled(sceneCfg.enableSvgf);
+            debugUi.ShowToast(sceneCfg.enableSvgf ? "SVGF DENOISER: ON" : "SVGF DENOISER: OFF");
+            std::cout << "[WindowApp] SVGF Denoiser: "
+                      << (sceneRenderer->IsSvgfActive() ? "ON" : "OFF") << "\n";
+        }
         if (rebuildRequested || inputTracker.toggleBindlessRequested ||
             inputTracker.toggleRtShadowRequested || inputTracker.toggleMeshletRequested ||
             inputTracker.toggleGtaoRequested || inputTracker.toggleAutoExposureRequested ||
@@ -1569,6 +1605,8 @@ int main(int argc, char** argv) {
                                   : "OFF")
               << ",FOG:" << (st.volumetricFogActive ? (st.volumetricRayQueryActive ? "RT" : "CSM") : "OFF")
               << ",GI:" << (st.giActive ? (st.giRayQueryActive ? "RT" : "SSGI") : "OFF")
+              << ",SVGF:" << (st.svgfActive ? "ON" : "OFF")
+              << ",ADVMAT:" << st.advancedPbrMaterialCount
               << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")
               << ",DOF:" << (st.dofActive ? "ON" : "OFF")
               << ",TM:" << renderer::passes::ToneMapOperatorName(st.toneMapOperator)

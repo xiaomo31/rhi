@@ -11,13 +11,16 @@ layout(set = 0, binding = 0) uniform CameraUBO {
 } uCam;
 
 struct PbrMaterialGpu {
-    uvec4 slotInfo;             // [albedoSlot, mrSlot, samplerSlot, normalSlot]
-    uvec4 extraSlots;           // [occlusionSlot, emissiveSlot, flags, alphaMode]
-    vec4 baseTint;              // rgba = baseColorFactor
-    vec4 pbrParams;             // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
-    vec4 emissiveAndScales;     // rgb = emissiveFactor * strength, w = normalScale
-    vec4 occlusionAndAlpha;     // x = occlusionStrength, y = alphaCutoff, z = reserved, w = reserved
+    uvec4 slotInfo;                 // [albedoSlot, mrSlot, samplerSlot, normalSlot]
+    uvec4 extraSlots;               // [occlusionSlot, emissiveSlot, flags, alphaMode]
+    vec4 baseTint;                  // rgba = baseColorFactor
+    vec4 pbrParams;                 // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
+    vec4 emissiveAndScales;         // rgb = emissiveFactor * strength, w = normalScale
+    vec4 occlusionAndAlpha;         // x = occlusionStrength, y = alphaCutoff, z = volumeThickness, w = anisotropyStrength
     vec4 clearcoatAndTransmission;  // x = clearcoatFactor, y = clearcoatRoughness, z = transmissionFactor, w = ior
+    vec4 volumeAttenuation;         // rgb = attenuationColor, w = attenuationDistance
+    vec4 sheenColorAndRough;        // rgb = sheenColorFactor, w = sheenRoughnessFactor
+    vec4 iridescenceAndAniso;       // x = iridescenceFactor, y = iridescenceIor, z = iridescenceThicknessMax, w = anisotropyRotation
 };
 
 layout(set = 1, binding = 0) uniform texture2D uBindlessTex[];

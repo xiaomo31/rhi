@@ -52,10 +52,13 @@ struct alignas(16) PbrMaterialGpuEntry {
     float baseTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};         // rgba = baseColorFactor
     float pbrParams[4] = {0.3f, 0.1f, 0.0f, 0.2f};        // [roughness, metallic, legacyEmissive, instTintMix]
     float emissiveAndScales[4] = {0.0f, 0.0f, 0.0f, 1.0f};// rgb = emissiveFactor * strength, w = normalScale
-    float occlusionAndAlpha[4] = {1.0f, 0.5f, 0.0f, 0.0f};// x = occlusionStrength, y = alphaCutoff
+    float occlusionAndAlpha[4] = {1.0f, 0.5f, 0.0f, 0.0f};// x=occlusionStrength, y=alphaCutoff, z=volumeThickness, w=anisotropyStrength
     float clearcoatAndTransmission[4] = {0.0f, 0.0f, 0.0f, 1.5f};  // x=clearcoat, y=ccRough, z=transmission, w=ior
+    float volumeAttenuation[4] = {1.0f, 1.0f, 1.0f, 1e6f};         // rgb=attenuationColor, w=attenuationDistance
+    float sheenColorAndRough[4] = {0.0f, 0.0f, 0.0f, 0.0f};        // rgb=sheenColor, w=sheenRoughness
+    float iridescenceAndAniso[4] = {0.0f, 1.3f, 400.0f, 0.0f};     // x=iridFactor, y=iridIor, z=iridThickMax, w=anisoRot
 };
-static_assert(sizeof(PbrMaterialGpuEntry) == 112, "PbrMaterialGpuEntry must match std430 layout");
+static_assert(sizeof(PbrMaterialGpuEntry) == 160, "PbrMaterialGpuEntry must match std430 layout");
 
 constexpr uint32_t kCubeIndexCount = 36;
 
@@ -504,6 +507,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     localLightShadowsActive_ = config_.enableLocalLightShadows && clusteredLightingActive_ &&
                                bindlessActive_ && localShadowPass_.IsSupported() && depthSampledOk;
     giActive_ = config_.enableGi && bindlessActive_ && giPass_.IsSupported() && depthSampledOk;
+    svgfActive_ = config_.enableSvgf;
     useSurfaceMrt_ = ssrActive_ || giActive_;
     motionBlurActive_ =
         config_.enableMotionBlur && cinematicPass_.IsMotionBlurSupported() && depthSampledOk;
@@ -620,11 +624,19 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         bool anyGltfNormalMap = false;
         clearcoatMaterialCount_ = 0u;
         transmissiveInstanceCount_ = 0u;
+        advancedPbrMaterialCount_ = 0u;
         hasTransmissiveMaterials_ = false;
         for (const auto& gm : gltfAsset.materials) {
             if (gm.normalTextureIndex >= 0) anyGltfNormalMap = true;
             if (gm.clearcoatFactor > 0.01f) ++clearcoatMaterialCount_;
             if (gm.transmissionFactor > 0.01f) hasTransmissiveMaterials_ = true;
+            const bool hasSheen =
+                (gm.sheenColorFactor[0] > 0.01f || gm.sheenColorFactor[1] > 0.01f ||
+                 gm.sheenColorFactor[2] > 0.01f);
+            if (gm.volumeThickness > 0.001f || hasSheen || gm.anisotropyStrength > 0.01f ||
+                gm.iridescenceFactor > 0.01f) {
+                ++advancedPbrMaterialCount_;
+            }
         }
         if (anyGltfNormalMap && bindlessActive_) {
             normalMappingActive_ = true;
@@ -1371,12 +1383,24 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                     matEntries[m].emissiveAndScales[3] = gm.normalScale;
                     matEntries[m].occlusionAndAlpha[0] = gm.occlusionStrength;
                     matEntries[m].occlusionAndAlpha[1] = gm.alphaCutoff;
-                    matEntries[m].occlusionAndAlpha[2] = 0.0f;
-                    matEntries[m].occlusionAndAlpha[3] = 0.0f;
+                    matEntries[m].occlusionAndAlpha[2] = gm.volumeThickness;
+                    matEntries[m].occlusionAndAlpha[3] = gm.anisotropyStrength;
                     matEntries[m].clearcoatAndTransmission[0] = gm.clearcoatFactor;
                     matEntries[m].clearcoatAndTransmission[1] = gm.clearcoatRoughness;
                     matEntries[m].clearcoatAndTransmission[2] = gm.transmissionFactor;
                     matEntries[m].clearcoatAndTransmission[3] = gm.ior;
+                    matEntries[m].volumeAttenuation[0] = gm.volumeAttenuationColor[0];
+                    matEntries[m].volumeAttenuation[1] = gm.volumeAttenuationColor[1];
+                    matEntries[m].volumeAttenuation[2] = gm.volumeAttenuationColor[2];
+                    matEntries[m].volumeAttenuation[3] = gm.volumeAttenuationDistance;
+                    matEntries[m].sheenColorAndRough[0] = gm.sheenColorFactor[0];
+                    matEntries[m].sheenColorAndRough[1] = gm.sheenColorFactor[1];
+                    matEntries[m].sheenColorAndRough[2] = gm.sheenColorFactor[2];
+                    matEntries[m].sheenColorAndRough[3] = gm.sheenRoughnessFactor;
+                    matEntries[m].iridescenceAndAniso[0] = gm.iridescenceFactor;
+                    matEntries[m].iridescenceAndAniso[1] = gm.iridescenceIor;
+                    matEntries[m].iridescenceAndAniso[2] = gm.iridescenceThicknessMax;
+                    matEntries[m].iridescenceAndAniso[3] = gm.anisotropyRotation;
                 }
             } else {
                 matEntries.resize(kPbrMaterialCount);
@@ -2414,6 +2438,14 @@ bool SceneRenderer::SetLocalLightShadowsEnabled(bool enabled) noexcept {
     return true;
 }
 
+void SceneRenderer::SetSvgfEnabled(bool enabled) noexcept {
+    if (svgfActive_ == enabled) return;
+    svgfActive_ = enabled;
+    config_.enableSvgf = enabled;
+    giHistoryValid_ = false;
+    ssrSvgfHistoryValid_ = false;
+}
+
 void SceneRenderer::SetSunAngles(float azimuthDeg, float elevationDeg) noexcept {
     float az = std::fmod(azimuthDeg, 360.0f);
     if (az < 0.0f) az += 360.0f;
@@ -2499,6 +2531,7 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     (void)SetLocalLightShadowsEnabled(preset.enableLocalLightShadows);
     (void)SetGiEnabled(preset.enableGi);
     SetGiIntensity(preset.giIntensity);
+    SetSvgfEnabled(preset.enableSvgf);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -2529,6 +2562,7 @@ void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     taaHistoryValid_ = false;
     volFogHistoryValid_ = false;
     giHistoryValid_ = false;
+    ssrSvgfHistoryValid_ = false;
     if (resourcePool_) {
         resourcePool_->TrimUnused(0);
     }
@@ -2730,6 +2764,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool wantGiDebug = (currentDebugView_ == DebugViewMode::GlobalIllumination);
     const bool wantDofDebug = (currentDebugView_ == DebugViewMode::DepthOfField);
     const bool wantRtReflDebug = (currentDebugView_ == DebugViewMode::RtReflections);
+    const bool wantVarianceDebug = (currentDebugView_ == DebugViewMode::SvgfVariance);
     const bool runMotionBlurThisFrame =
         motionBlurActive_ && (currentDebugView_ == DebugViewMode::Final);
     const bool runDofThisFrame = (dofActive_ && currentDebugView_ == DebugViewMode::Final) ||
@@ -2759,6 +2794,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (!r.ok()) return r;
         if (giResized) {
             giHistoryValid_ = false;
+        }
+    }
+    if (ssrActive_ && svgfActive_ && ssrPass_.IsSvgfSupported()) {
+        bool ssrSvgfResized = false;
+        r = ssrPass_.EnsureSvgfTargets(width, height, ssrSvgfResized);
+        if (!r.ok()) return r;
+        if (ssrSvgfResized) {
+            ssrSvgfHistoryValid_ = false;
         }
     }
 
@@ -2823,8 +2866,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool useRtReflThisFrame = runSsrThisFrame && rtReflectionsActive_ &&
                                     ssrPass_.IsRtReflectionSupported() && useRtShadowSource &&
                                     bindlessActive_;
+    const bool runSsrSvgfThisFrame =
+        runSsrThisFrame && svgfActive_ && ssrPass_.IsSvgfSupported() && !wantRtReflDebug &&
+        ssrPass_.GetSvgfHistoryTexture(0).IsValid();
+    const uint32_t currSsrSvgfIdx = currSsrSvgfSlot_ & 1u;
+    const uint32_t prevSsrSvgfIdx = currSsrSvgfIdx ^ 1u;
+    const bool usePrevSsrSvgf = runSsrSvgfThisFrame && ssrSvgfHistoryValid_ &&
+                                ssrPass_.IsSvgfSlotInitialized(prevSsrSvgfIdx);
     const bool runGiThisFrame =
-        giActive_ && (currentDebugView_ == DebugViewMode::Final || wantGiDebug);
+        giActive_ &&
+        (currentDebugView_ == DebugViewMode::Final || wantGiDebug || wantVarianceDebug);
+    const bool runGiSvgfAtrous = runGiThisFrame && svgfActive_;
     const bool useGiRayQuery =
         runGiThisFrame && giPass_.IsRayQueryGiSupported() && useRtShadowSource;
     const uint32_t currGiIdx = currGiSlot_ & 1u;
@@ -2833,7 +2885,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                            giPass_.IsHistorySlotInitialized(prevGiIdx);
     const bool runTransmissionCopy =
         hasTransmissiveMaterials_ && !transparentInstances_.empty() && useHighEndShading_ &&
-        currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug;
+        currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug &&
+        !wantVarianceDebug;
     const bool runVolFogThisFrame =
         volumetricFogActive_ &&
         (currentDebugView_ == DebugViewMode::Final || wantVolumetricDebug);
@@ -4120,7 +4173,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const rhi::Handle<rhi::TextureView> postMbHdrView =
         runMotionBlurThisFrame ? pooledHdrMotionBlurView : postTaaHdrView;
     const bool disabledFeatureDebugView =
-        (wantGiDebug && !runGiThisFrame) ||
+        ((wantGiDebug || wantVarianceDebug) && !runGiThisFrame) ||
         (currentDebugView_ == DebugViewMode::Ssr && !runSsrThisFrame) ||
         (wantRtReflDebug && !runSsrThisFrame) ||
         (wantVolumetricDebug && !runVolFogThisFrame) ||
@@ -4492,10 +4545,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         pooledHdrTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     uint32_t vSsrSurface = 0;
     uint32_t vSsrRaw = 0;
+    uint32_t vPrevSsrSvgf = 0;
+    uint32_t vCurrSsrSvgf = 0;
+    uint32_t vPrevSsrMoments = 0;
+    uint32_t vCurrSsrMoments = 0;
     uint32_t vHdrSsr = 0;
     uint32_t vRawGi = 0;
     uint32_t vPrevGi = 0;
     uint32_t vCurrGi = 0;
+    uint32_t vPrevGiMoments = 0;
+    uint32_t vCurrGiMoments = 0;
+    uint32_t vGiAtrous = 0;
     uint32_t vHdrGi = 0;
     uint32_t vOpaqueBg = 0;
     if (useSurfaceMrt_) {
@@ -4505,6 +4565,25 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (runSsrThisFrame) {
         vSsrRaw = renderGraph_.ImportExternalTexture(
             pooledSsrRawTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+        if (runSsrSvgfThisFrame) {
+            const rhi::ResourceState currSsrInit = ssrPass_.IsSvgfSlotInitialized(currSsrSvgfIdx)
+                                                       ? rhi::ResourceState::ShaderRead
+                                                       : rhi::ResourceState::Undefined;
+            vCurrSsrSvgf = renderGraph_.ImportExternalTexture(
+                ssrPass_.GetSvgfHistoryTexture(currSsrSvgfIdx), currSsrInit,
+                rhi::ResourceState::ShaderRead);
+            vCurrSsrMoments = renderGraph_.ImportExternalTexture(
+                ssrPass_.GetSvgfMomentsTexture(currSsrSvgfIdx), currSsrInit,
+                rhi::ResourceState::ShaderRead);
+            if (usePrevSsrSvgf) {
+                vPrevSsrSvgf = renderGraph_.ImportExternalTexture(
+                    ssrPass_.GetSvgfHistoryTexture(prevSsrSvgfIdx), rhi::ResourceState::ShaderRead,
+                    rhi::ResourceState::ShaderRead);
+                vPrevSsrMoments = renderGraph_.ImportExternalTexture(
+                    ssrPass_.GetSvgfMomentsTexture(prevSsrSvgfIdx), rhi::ResourceState::ShaderRead,
+                    rhi::ResourceState::ShaderRead);
+            }
+        }
         vHdrSsr = renderGraph_.ImportExternalTexture(
             pooledHdrSsrTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
@@ -4517,10 +4596,22 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                                   : rhi::ResourceState::Undefined;
         vCurrGi = renderGraph_.ImportExternalTexture(
             giPass_.GetHistoryTexture(currGiIdx), currGiInit, rhi::ResourceState::ShaderRead);
+        vCurrGiMoments = renderGraph_.ImportExternalTexture(
+            giPass_.GetMomentsTexture(currGiIdx), currGiInit, rhi::ResourceState::ShaderRead);
         if (usePrevGi) {
             vPrevGi = renderGraph_.ImportExternalTexture(
                 giPass_.GetHistoryTexture(prevGiIdx), rhi::ResourceState::ShaderRead,
                 rhi::ResourceState::ShaderRead);
+            vPrevGiMoments = renderGraph_.ImportExternalTexture(
+                giPass_.GetMomentsTexture(prevGiIdx), rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::ShaderRead);
+        }
+        if (runGiSvgfAtrous) {
+            const rhi::ResourceState atrousInit = giPass_.IsAtrousOutputInitialized()
+                                                      ? rhi::ResourceState::ShaderRead
+                                                      : rhi::ResourceState::Undefined;
+            vGiAtrous = renderGraph_.ImportExternalTexture(
+                giPass_.GetAtrousOutputTexture(), atrousInit, rhi::ResourceState::ShaderRead);
         }
         vHdrGi = renderGraph_.ImportExternalTexture(
             pooledHdrGiTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
@@ -5749,9 +5840,43 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
             });
 
+        if (runSsrSvgfThisFrame) {
+            std::vector<graph::PassResourceUsage> ssrSvgfUsages{
+                {vSsrRaw, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vCurrSsrSvgf, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+                {vCurrSsrMoments, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+            };
+            if (usePrevSsrSvgf) {
+                ssrSvgfUsages.push_back(
+                    {vPrevSsrSvgf, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+                ssrSvgfUsages.push_back(
+                    {vPrevSsrMoments, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+            }
+            if (runVelocityThisFrame) {
+                ssrSvgfUsages.push_back(
+                    {vVelocityTex, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+            }
+            renderGraph_.AddPass(
+                "SsrSvgfPass", rhi::QueueType::Graphics, ssrSvgfUsages,
+                [this, pooledCameraUbo, pooledSsrRawView, pooledDepthView, pooledSurfaceView,
+                 pooledVelocityView, prevSsrSvgfIdx, currSsrSvgfIdx, usePrevSsrSvgf,
+                 &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                    rhi::Result sr = ssrPass_.RecordSvgfDenoise(
+                        cl, *descriptorCache_, pooledCameraUbo, pooledSsrRawView, pooledDepthView,
+                        pooledSurfaceView, pooledVelocityView, postPass_.GetFallbackBlackView(),
+                        prevSsrSvgfIdx, currSsrSvgfIdx, usePrevSsrSvgf, 0.84f);
+                    if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
+                });
+        }
+
+        const uint32_t vSsrCompInput = runSsrSvgfThisFrame ? vCurrSsrSvgf : vSsrRaw;
+        const rhi::Handle<rhi::TextureView> ssrCompInputView =
+            runSsrSvgfThisFrame ? ssrPass_.GetSvgfHistoryView(currSsrSvgfIdx) : pooledSsrRawView;
         std::array<graph::PassResourceUsage, 5> ssrCompUsages{{
             {vSceneHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
-            {vSsrRaw, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrCompInput, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vHdrSsr, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
@@ -5759,11 +5884,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         const bool debugSsrOnly = (currentDebugView_ == DebugViewMode::Ssr || wantRtReflDebug);
         renderGraph_.AddPass(
             "SsrCompositePass", rhi::QueueType::Graphics, ssrCompUsages,
-            [this, pooledCameraUbo, pooledHdrView, pooledSsrRawView, pooledSurfaceView,
+            [this, pooledCameraUbo, pooledHdrView, ssrCompInputView, pooledSurfaceView,
              pooledDepthView, pooledHdrSsrView, width, height, debugSsrOnly, &postRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result sr = ssrPass_.RecordComposite(
-                    cl, *descriptorCache_, pooledCameraUbo, pooledHdrView, pooledSsrRawView,
+                    cl, *descriptorCache_, pooledCameraUbo, pooledHdrView, ssrCompInputView,
                     pooledSurfaceView, pooledDepthView, pooledHdrSsrView, width, height,
                     config_.ssrIntensity, debugSsrOnly);
                 if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
@@ -5802,9 +5927,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vCurrGi, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+            {vCurrGiMoments, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
         };
         if (usePrevGi) {
             giDenoiseUsages.push_back({vPrevGi, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+            giDenoiseUsages.push_back(
+                {vPrevGiMoments, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
         }
         if (runVelocityThisFrame) {
             giDenoiseUsages.push_back(
@@ -5818,13 +5946,35 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 rhi::Result gr = giPass_.RecordDenoise(
                     cl, *descriptorCache_, pooledCameraUbo, pooledDepthView, pooledSurfaceView,
                     pooledVelocityView, postPass_.GetFallbackBlackView(), prevGiIdx, currGiIdx,
-                    usePrevGi, 0.78f);
+                    usePrevGi, 0.84f, svgfActive_);
                 if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
             });
 
+        if (runGiSvgfAtrous) {
+            std::array<graph::PassResourceUsage, 4> atrousUsages{{
+                {vCurrGi, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vGiAtrous, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+            }};
+            renderGraph_.AddPass(
+                "GiSvgfAtrousPass", rhi::QueueType::Graphics, atrousUsages,
+                [this, pooledCameraUbo, pooledDepthView, pooledSurfaceView, currGiIdx,
+                 &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                    rhi::Result gr = giPass_.RecordSvgfAtrous(
+                        cl, *descriptorCache_, pooledCameraUbo, pooledDepthView, pooledSurfaceView,
+                        currGiIdx);
+                    if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
+                });
+        }
+
+        const uint32_t vGiCompInput = runGiSvgfAtrous ? vGiAtrous : vCurrGi;
+        const rhi::Handle<rhi::TextureView> giCompInputView =
+            runGiSvgfAtrous ? giPass_.GetAtrousOutputView() : giPass_.GetHistoryView(currGiIdx);
+        const uint32_t giDebugMode = wantVarianceDebug ? 2u : (wantGiDebug ? 1u : 0u);
         std::array<graph::PassResourceUsage, 5> giCompUsages{{
             {vPreGiHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
-            {vCurrGi, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vGiCompInput, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vHdrGi, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
@@ -5832,12 +5982,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         renderGraph_.AddPass(
             "GiCompositePass", rhi::QueueType::Graphics, giCompUsages,
             [this, pooledCameraUbo, preGiHdrView, pooledDepthView, pooledSurfaceView,
-             pooledHdrGiView, currGiIdx, width, height, wantGiDebug, &postRecordErr](
+             pooledHdrGiView, giCompInputView, width, height, giDebugMode, &postRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result gr = giPass_.RecordComposite(
                     cl, *descriptorCache_, pooledCameraUbo, preGiHdrView, pooledDepthView,
-                    pooledSurfaceView, pooledHdrGiView, currGiIdx, width, height,
-                    config_.giIntensity, wantGiDebug);
+                    pooledSurfaceView, pooledHdrGiView, giCompInputView, width, height,
+                    config_.giIntensity, giDebugMode);
                 if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
             });
     }
@@ -6380,8 +6530,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         volFogHistoryValid_ = true;
         currVolFogSlot_ ^= 1u;
     }
+    if (runSsrSvgfThisFrame) {
+        ssrPass_.MarkSvgfSlotInitialized(currSsrSvgfIdx);
+        ssrSvgfHistoryValid_ = true;
+        currSsrSvgfSlot_ ^= 1u;
+    }
     if (runGiThisFrame) {
         giPass_.MarkHistorySlotInitialized(currGiIdx);
+        if (runGiSvgfAtrous) {
+            giPass_.MarkAtrousOutputInitialized();
+        }
         giHistoryValid_ = true;
         currGiSlot_ ^= 1u;
     }
@@ -6518,6 +6676,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.localLightShadowRayQueryActive =
         lastStats_.localLightShadowsActive && useLocalShadowRt;
     lastStats_.activeLocalShadowLightCount = activeLocalShadowCount;
+    lastStats_.svgfActive = (runGiSvgfAtrous || runSsrSvgfThisFrame);
+    lastStats_.advancedPbrMaterialCount = advancedPbrMaterialCount_;
     activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
@@ -6767,9 +6927,12 @@ void SceneRenderer::ShutdownResources() {
     useSurfaceMrt_ = false;
     giHistoryValid_ = false;
     currGiSlot_ = 0;
+    ssrSvgfHistoryValid_ = false;
+    currSsrSvgfSlot_ = 0;
     hasTransmissiveMaterials_ = false;
     clearcoatMaterialCount_ = 0;
     transmissiveInstanceCount_ = 0;
+    advancedPbrMaterialCount_ = 0;
     prevVertexValid_ = false;
     volFogHistoryValid_ = false;
     currVolFogSlot_ = 0;

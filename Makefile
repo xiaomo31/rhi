@@ -101,7 +101,8 @@ TEST_BINS := \
 	build/test_m15_gi_clearcoat_transmission \
 	build/test_m16_cinematic_postprocess \
 	build/test_m17_hybrid_rt_reflections_local_shadows \
-	build/test_m18_interactive_debug_ui
+	build/test_m18_interactive_debug_ui \
+	build/test_m19_svgf_advanced_materials
 
 .PHONY: all shaders test ci clean
 

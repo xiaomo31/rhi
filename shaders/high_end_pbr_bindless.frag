@@ -21,13 +21,16 @@ layout(set = 1, binding = 1) uniform texture2D tFallbackAlbedo;
 layout(set = 1, binding = 2) uniform sampler sLinear;
 
 struct PbrMaterialGpu {
-    uvec4 slotInfo;             // [albedoSlot, mrSlot, samplerSlot, normalSlot]
-    uvec4 extraSlots;           // [occlusionSlot, emissiveSlot, flags, alphaMode]
-    vec4 baseTint;              // rgba = baseColorFactor
-    vec4 pbrParams;             // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
-    vec4 emissiveAndScales;     // rgb = emissiveFactor * emissiveStrength, w = normalScale
-    vec4 occlusionAndAlpha;     // x = occlusionStrength, y = alphaCutoff, z = reserved, w = reserved
+    uvec4 slotInfo;                 // [albedoSlot, mrSlot, samplerSlot, normalSlot]
+    uvec4 extraSlots;               // [occlusionSlot, emissiveSlot, flags, alphaMode]
+    vec4 baseTint;                  // rgba = baseColorFactor
+    vec4 pbrParams;                 // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
+    vec4 emissiveAndScales;         // rgb = emissiveFactor * emissiveStrength, w = normalScale
+    vec4 occlusionAndAlpha;         // x = occlusionStrength, y = alphaCutoff, z = volumeThickness, w = anisotropyStrength
     vec4 clearcoatAndTransmission;  // x = clearcoatFactor, y = clearcoatRoughness, z = transmissionFactor, w = ior
+    vec4 volumeAttenuation;         // rgb = attenuationColor, w = attenuationDistance
+    vec4 sheenColorAndRough;        // rgb = sheenColorFactor, w = sheenRoughnessFactor
+    vec4 iridescenceAndAniso;       // x = iridescenceFactor, y = iridescenceIor, z = iridescenceThicknessMax, w = anisotropyRotation
 };
 
 struct PointLightGpu {
@@ -112,18 +115,146 @@ vec2 DirToEquirectUv(vec3 d) {
     return vec2(phi / (2.0 * kPi) + 0.5, theta / kPi);
 }
 
-vec3 EvaluateGGXLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 baseColor, float roughness,
-                      float metallic, vec3 F0) {
+// M19 KHR_materials_anisotropy: Anisotropic GGX NDF & Smith Correlated Visibility
+float DistributionGGXAniso(vec3 N, vec3 T, vec3 B, vec3 H, float at, float ab) {
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float NdotH = max(dot(N, H), 0.0);
+    float a2 = at * ab;
+    vec3 v = vec3(ab * TdotH, at * BdotH, a2 * NdotH);
+    float v2 = dot(v, v);
+    float w2 = a2 / max(v2, 1e-6);
+    return a2 * w2 * w2 / kPi;
+}
+
+float VisibilityGGXAniso(float NdotL, float NdotV, float TdotL, float BdotL,
+                         float TdotV, float BdotV, float at, float ab) {
+    float lambdaV = NdotL * length(vec3(at * TdotV, ab * BdotV, NdotV));
+    float lambdaL = NdotV * length(vec3(at * TdotL, ab * BdotL, NdotL));
+    return 0.5 / max(lambdaV + lambdaL, 1e-5);
+}
+
+// M19 KHR_materials_sheen: Charlie microflake distribution & Ashikhmin visibility
+float DistributionCharlie(float sheenRoughness, float NdotH) {
+    float r = clamp(sheenRoughness, 0.07, 1.0);
+    float invR = 1.0 / (r * r);
+    float sin2H = max(1.0 - NdotH * NdotH, 0.0001);
+    return (2.0 + invR) * pow(sin2H, invR * 0.5) / (2.0 * kPi);
+}
+
+float VisibilityAshikhmin(float NdotL, float NdotV) {
+    return 1.0 / max(4.0 * (NdotL + NdotV - NdotL * NdotV), 1e-4);
+}
+
+// M19 KHR_materials_iridescence: Airy thin-film interference (Belcour & Barla 2017 / glTF spec)
+vec3 EvalSensitivity(float opd, vec3 shift) {
+    float phase = 2.0 * kPi * opd * 1e-9;
+    const vec3 val = vec3(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    const vec3 pos = vec3(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    const vec3 var = vec3(4.3278e+09, 9.3046e+09, 6.6121e+09);
+
+    vec3 xyz = val * sqrt(2.0 * kPi * var) * cos(pos * phase + shift) *
+               exp(-phase * phase * var);
+    xyz.x += 9.7470e-14 * sqrt(2.0 * kPi * 4.5282e+09) *
+             cos(2.2399e+06 * phase + shift.x) * exp(-4.5282e+09 * phase * phase);
+    xyz /= 1.0685e-7;
+
+    const mat3 kXyzToSrgb = mat3(
+         3.2404542, -0.9692660,  0.0556434,
+        -1.5371385,  1.8760108, -0.2040259,
+        -0.4985314,  0.0415560,  1.0572252
+    );
+    return kXyzToSrgb * xyz;
+}
+
+vec3 EvalIridescence(float outsideIor, float eta2, float cosTheta1, float thinFilmThickness,
+                     vec3 baseF0) {
+    float iridIor = mix(outsideIor, eta2, smoothstep(0.0, 0.03, thinFilmThickness));
+    float sinTheta2Sq = (outsideIor / iridIor) * (outsideIor / iridIor) *
+                        max(1.0 - cosTheta1 * cosTheta1, 0.0);
+    float cosTheta2Sq = 1.0 - sinTheta2Sq;
+    if (cosTheta2Sq < 0.0) {
+        return vec3(1.0);
+    }
+    float cosTheta2 = sqrt(cosTheta2Sq);
+
+    float r0 = (iridIor - outsideIor) / (iridIor + outsideIor);
+    r0 *= r0;
+    float R12 = r0 + (1.0 - r0) * pow(clamp(1.0 - cosTheta1, 0.0, 1.0), 5.0);
+    float T121 = 1.0 - R12;
+    float phi12 = (iridIor < outsideIor) ? kPi : 0.0;
+    float phi21 = kPi - phi12;
+
+    vec3 baseIor = (vec3(1.0) + sqrt(clamp(baseF0, vec3(0.0), vec3(0.9999)))) /
+                   max(vec3(1.0) - sqrt(clamp(baseF0, vec3(0.0), vec3(0.9999))), vec3(1e-4));
+    vec3 R1 = (baseIor - vec3(iridIor)) / (baseIor + vec3(iridIor));
+    R1 = clamp(R1 * R1, vec3(0.0), vec3(0.9999));
+    vec3 R23 = R1 + (vec3(1.0) - R1) * pow(clamp(1.0 - cosTheta2, 0.0, 1.0), 5.0);
+    vec3 phi23 = mix(vec3(0.0), vec3(kPi), lessThan(baseIor, vec3(iridIor)));
+
+    float opd = 2.0 * iridIor * thinFilmThickness * cosTheta2;
+    vec3 phi = vec3(phi21) + phi23;
+
+    vec3 R123 = clamp(R12 * R23, vec3(1e-5), vec3(0.9999));
+    vec3 r123 = sqrt(R123);
+    vec3 Rs = (T121 * T121) * R23 / (vec3(1.0) - R123);
+
+    vec3 C0 = vec3(R12) + Rs;
+    vec3 I = C0;
+    vec3 Cm = Rs - vec3(T121);
+    for (int m = 1; m <= 2; ++m) {
+        Cm *= r123;
+        vec3 Sm = 2.0 * EvalSensitivity(float(m) * opd, float(m) * phi);
+        I += Cm * Sm;
+    }
+    return clamp(I, vec3(0.0), vec3(1.0));
+}
+
+vec3 EvaluatePbrLight(vec3 N, vec3 Ta, vec3 Ba, vec3 V, vec3 L, vec3 radiance, vec3 baseColor,
+                      float roughness, float metallic, vec3 F0, float anisoStrength,
+                      float iridFactor, float iridIor, float iridThick,
+                      vec3 sheenColor, float sheenRough) {
     float NdotL = max(dot(N, L), 0.0);
     if (NdotL <= 0.0) return vec3(0.0);
     float NdotV = max(dot(N, V), 0.001);
     vec3 H = normalize(V + L);
-    float NDF = DistributionGGX(N, H, roughness);
-    float G = GeometrySmith(N, V, L, roughness);
-    vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
-    vec3 spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    float VdotH = max(dot(H, V), 0.0);
+
+    vec3 F = FresnelSchlick(VdotH, F0);
+    if (iridFactor > 0.001) {
+        vec3 F_irid = EvalIridescence(1.0, iridIor, VdotH, iridThick, F0);
+        F = mix(F, F_irid, iridFactor);
+    }
+
+    vec3 spec;
+    if (anisoStrength > 0.001) {
+        float a = roughness * roughness;
+        float at = clamp(mix(a, 1.0, anisoStrength * anisoStrength), 0.004, 1.0);
+        float ab = clamp(a, 0.004, 1.0);
+        float D = DistributionGGXAniso(N, Ta, Ba, H, at, ab);
+        float Vis = VisibilityGGXAniso(NdotL, NdotV, dot(Ta, L), dot(Ba, L),
+                                       dot(Ta, V), dot(Ba, V), at, ab);
+        spec = D * Vis * F;
+    } else {
+        float NDF = DistributionGGX(N, H, roughness);
+        float G = GeometrySmith(N, V, L, roughness);
+        spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    }
+
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    return (kD * baseColor / kPi + spec) * radiance * NdotL;
+    vec3 brdf = kD * baseColor / kPi + spec;
+
+    float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+    if (maxSheen > 0.001) {
+        float NdotH = max(dot(N, H), 0.0);
+        float D_sh = DistributionCharlie(sheenRough, NdotH);
+        float V_sh = VisibilityAshikhmin(NdotL, NdotV);
+        vec3 sheenTerm = sheenColor * D_sh * V_sh;
+        float sheenScale = clamp(1.0 - maxSheen * 0.35 * (1.0 - sheenRough * 0.4), 0.25, 1.0);
+        brdf = brdf * sheenScale + sheenTerm;
+    }
+
+    return brdf * radiance * NdotL;
 }
 
 vec3 HashClusterColor(uint id) {
@@ -304,9 +435,34 @@ void main() {
     vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
     vec3 F0 = mix(vec3(0.04), baseColor, metallic);
 
-    // 1. Directional sun GGX direct lighting
+    // M19: Extract extended PBR material parameters (Anisotropy / Iridescence / Sheen / Volume)
+    float anisoStrength = clamp(mat.occlusionAndAlpha.w, 0.0, 1.0);
+    float anisoRot = mat.iridescenceAndAniso.w;
+    float iridFactor = clamp(mat.iridescenceAndAniso.x, 0.0, 1.0);
+    float iridIor = clamp(mat.iridescenceAndAniso.y, 1.01, 2.5);
+    float iridThick = clamp(mat.iridescenceAndAniso.z, 50.0, 1200.0);
+    vec3 sheenColor = max(mat.sheenColorAndRough.rgb, vec3(0.0));
+    float sheenRough = clamp(mat.sheenColorAndRough.w, 0.07, 1.0);
+
+    // Construct orthonormal anisotropic tangent basis (Ta, Ba) around perturbed shading normal N
+    vec3 baseT = inTangent.xyz - N * dot(N, inTangent.xyz);
+    if (dot(baseT, baseT) < 1e-5) {
+        vec3 upRef = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        baseT = normalize(cross(upRef, N));
+    } else {
+        baseT = normalize(baseT);
+    }
+    vec3 baseB = normalize(cross(N, baseT)) * ((inTangent.w < 0.0) ? -1.0 : 1.0);
+    float cRot = cos(anisoRot);
+    float sRot = sin(anisoRot);
+    vec3 Ta = normalize(baseT * cRot + baseB * sRot);
+    vec3 Ba = normalize(-baseT * sRot + baseB * cRot);
+
+    // 1. Directional sun GGX / Extended PBR direct lighting
     vec3 sunRadiance = vec3(2.85, 2.75, 2.55);
-    vec3 direct = EvaluateGGXLight(N, V, L, sunRadiance, baseColor, roughness, metallic, F0) * sunVis;
+    vec3 direct = EvaluatePbrLight(N, Ta, Ba, V, L, sunRadiance, baseColor, roughness, metallic, F0,
+                                   anisoStrength, iridFactor, iridIor, iridThick, sheenColor,
+                                   sheenRough) * sunVis;
 
     // 2. Dynamic multi-light GGX direct lighting:
     //    - M12 Clustered Forward+ (up to 256 Point + Spot lights via 16x9x24 3D frustum clusters)
@@ -364,7 +520,9 @@ void main() {
                 }
                 if (atten > 1e-5) {
                     vec3 pRad = cl.colorAndIntensity.rgb * cl.colorAndIntensity.w * atten;
-                    direct += EvaluateGGXLight(N, V, pL, pRad, baseColor, roughness, metallic, F0);
+                    direct += EvaluatePbrLight(N, Ta, Ba, V, pL, pRad, baseColor, roughness,
+                                               metallic, F0, anisoStrength, iridFactor, iridIor,
+                                               iridThick, sheenColor, sheenRough);
                 }
             }
         }
@@ -385,17 +543,35 @@ void main() {
                     float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
                     float atten = (smoothWin * smoothWin) / (distSq + 0.25);
                     vec3 pRad = pl.colorAndIntensity.rgb * pl.colorAndIntensity.w * atten;
-                    direct += EvaluateGGXLight(N, V, pL, pRad, baseColor, roughness, metallic, F0);
+                    direct += EvaluatePbrLight(N, Ta, Ba, V, pL, pRad, baseColor, roughness,
+                                               metallic, F0, anisoStrength, iridFactor, iridIor,
+                                               iridThick, sheenColor, sheenRough);
                 }
             }
         }
     }
 
-    // 3. Ambient / Split-Sum Compute IBL
+    // 3. Ambient / Split-Sum Compute IBL (with Anisotropic Bent Normal + Iridescence + Sheen IBL)
     vec3 ambient = vec3(0.0);
     vec3 envSpec = vec3(0.0);
-    vec3 R = reflect(-V, N);
+    vec3 iblN = N;
+    if (anisoStrength > 0.001) {
+        vec3 anisoDir = Ba;
+        vec3 anisoTan = cross(anisoDir, V);
+        if (dot(anisoTan, anisoTan) > 1e-5) {
+            vec3 anisoBentN = normalize(cross(normalize(anisoTan), anisoDir));
+            float bendFactor = anisoStrength * clamp(1.25 - roughness, 0.0, 1.0) * 0.65;
+            iblN = normalize(mix(N, anisoBentN, bendFactor));
+        }
+    }
+    vec3 R = reflect(-V, iblN);
     float NdotV = max(dot(N, V), 0.001);
+
+    vec3 F_ibl_base = FresnelSchlickRoughness(NdotV, F0, roughness);
+    if (iridFactor > 0.001) {
+        vec3 F_irid_ibl = EvalIridescence(1.0, iridIor, NdotV, iridThick, F0);
+        F_ibl_base = mix(F_ibl_base, F_irid_ibl, iridFactor);
+    }
 
     if (uCam.lightingParams.x > 0.5 && uCam.bindlessSlots.x != 0u &&
         uCam.extraSlots.x != 0u && uCam.extraSlots.y != 0u) {
@@ -404,8 +580,7 @@ void main() {
         uint brdfSlot = uCam.extraSlots.y;
         float iblGain = max(uCam.lightingParams.w, 0.1);
 
-        vec3 F_ibl = FresnelSchlickRoughness(NdotV, F0, roughness);
-        vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
+        vec3 kD_ibl = (vec3(1.0) - F_ibl_base) * (1.0 - metallic);
         vec3 irradiance = texture(
             sampler2D(uBindlessTex[nonuniformEXT(irrSlot)], sLinear),
             DirToEquirectUv(N)).rgb;
@@ -418,15 +593,28 @@ void main() {
         vec2 brdf = texture(
             sampler2D(uBindlessTex[nonuniformEXT(brdfSlot)], sLinear),
             vec2(clamp(NdotV, 0.01, 0.99), clamp(roughness, 0.02, 0.99))).rg;
-        envSpec = prefiltered * (F_ibl * brdf.x + vec3(brdf.y)) * iblGain * ao;
+        envSpec = prefiltered * (F_ibl_base * brdf.x + vec3(brdf.y)) * iblGain * ao;
+
+        // Grazing velvet sheen environment lobe
+        float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+        if (maxSheen > 0.001) {
+            float sheenGrazing = pow(clamp(1.0 - NdotV, 0.0, 1.0), mix(1.6, 3.8, 1.0 - sheenRough));
+            vec3 sheenPref = textureLod(
+                sampler2D(uBindlessTex[nonuniformEXT(preSlot)], sLinear),
+                DirToEquirectUv(reflect(-V, N)), clamp(sheenRough * 4.0, 0.5, 4.0)).rgb;
+            envSpec += sheenColor * sheenPref * (0.25 + 1.15 * sheenGrazing) * iblGain * ao;
+        }
     } else {
-        vec3 H = normalize(V + L);
-        vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
         vec3 skyColor = vec3(0.32, 0.44, 0.65);
         vec3 groundColor = vec3(0.14, 0.12, 0.10);
         vec3 hemi = mix(groundColor, skyColor, N.y * 0.5 + 0.5);
         ambient = baseColor * hemi * (uCam.lightDirAndAmbient.w * 1.65) * ao;
-        envSpec = mix(groundColor, skyColor * 1.4, R.y * 0.5 + 0.5) * F * (1.0 - roughness * 0.7) * ao;
+        envSpec = mix(groundColor, skyColor * 1.4, R.y * 0.5 + 0.5) * F_ibl_base * (1.0 - roughness * 0.7) * ao;
+        float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+        if (maxSheen > 0.001) {
+            float sheenGrazing = pow(clamp(1.0 - NdotV, 0.0, 1.0), 2.2);
+            envSpec += sheenColor * hemi * (0.35 + 1.1 * sheenGrazing) * ao;
+        }
     }
 
     // 4. Emissive (glTF 2.0 emissiveTexture * emissiveFactor * strength, or legacy procedural mr.r mask)
@@ -511,9 +699,30 @@ void main() {
                             clamp(baseUv - disp, vec2(0.002), vec2(0.998))).b;
         vec3 refractedBg = vec3(bgR, bgG, bgB) * baseColor;
 
-        // Combine refracted background with sharp glass Fresnel reflection + direct specular
-        vec3 glassSpec = direct + envSpec + clearcoatContrib;
-        vec3 transResult = mix(refractedBg, glassSpec, clamp(F_tr.r * 1.15 + 0.05, 0.0, 0.95)) + emissive;
+        // M19 KHR_materials_volume: Beer-Lambert physical internal absorption through colored glass
+        float volThickness = max(mat.occlusionAndAlpha.z, 0.0);
+        if (volThickness > 0.001) {
+            float attenDist = max(mat.volumeAttenuation.w, 0.001);
+            vec3 attenCol = clamp(mat.volumeAttenuation.rgb, vec3(0.002), vec3(1.0));
+            vec3 sigmaA = -log(attenCol) / attenDist;
+            float opticalPath = volThickness * mix(1.0, 1.85, 1.0 - clamp(NdotV, 0.0, 1.0));
+            vec3 volTransmittance = exp(-sigmaA * opticalPath);
+            refractedBg *= volTransmittance;
+        }
+
+        // Combine physically attenuated refracted volume with pure dielectric specular (no diffuse washout)
+        vec3 sunGlassSpec = vec3(0.0);
+        float NdotL_glass = max(dot(N, L), 0.0);
+        if (NdotL_glass > 0.0) {
+            vec3 H_g = normalize(V + L);
+            float D_g = DistributionGGX(N, H_g, roughness);
+            float G_g = GeometrySmith(N, V, L, roughness);
+            vec3 F_g = FresnelSchlick(max(dot(H_g, V), 0.0), vec3(f0Ior));
+            sunGlassSpec = (D_g * G_g * F_g) / max(4.0 * NdotV * NdotL_glass, 1e-4) *
+                           (sunRadiance * sunVis) * NdotL_glass;
+        }
+        vec3 transResult = refractedBg * (vec3(1.0) - F_tr) + sunGlassSpec + envSpec +
+                           clearcoatContrib + emissive;
         finalColor = mix(finalColor, transResult, transmissionFactor);
         finalAlpha = mix(finalAlpha, 1.0, transmissionFactor);
     }
